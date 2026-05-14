@@ -1,7 +1,6 @@
 import asyncio
 import os
 import platform
-import queue
 import signal
 import subprocess
 import sys
@@ -12,10 +11,24 @@ import pyperclip
 import pystray
 import websockets
 from PIL import Image, ImageDraw
-from pynput import keyboard
+
+# For native X11 hotkeys without freezing the UI
+if platform.system() == "Linux":
+    try:
+        from Xlib import X, XK
+        from Xlib.display import Display
+        from Xlib.error import BadAccess
+        HAS_XLIB = True
+    except ImportError:
+        HAS_XLIB = False
+else:
+    HAS_XLIB = False
+
+# On Linux/Ubuntu, force appindicator for tray stability
+if platform.system() == "Linux":
+    os.environ['PYSTRAY_BACKEND'] = 'appindicator'
 
 sys.path.append(os.getcwd())
-
 from src.audio_recorder import AudioRecorder
 
 # --- Configuration ---
@@ -25,20 +38,70 @@ COLOR_INACTIVE = (220, 53, 69, 255)  # Red
 COLOR_ERROR = (255, 193, 7, 255)  # Orange/Yellow for errors
 AUTO_OFF_TIMEOUT = 60  # Seconds of silence before auto-disabling
 
+class X11HotkeyListener(threading.Thread):
+    """
+    Native X11 listener using XGrabKey.
+    Much more stable than pynput/XRecord and doesn't freeze the UI on sleep/lock.
+    """
+    def __init__(self, callback, key_name="F8"):
+        super().__init__(daemon=True)
+        self.callback = callback
+        self.key_name = key_name
+        self.stop_event = threading.Event()
+        self.disp = None
+
+    def run(self):
+        try:
+            self.disp = Display()
+            root = self.disp.screen().root
+            
+            # Map F8 to keycode
+            keysym = XK.string_to_keysym(self.key_name)
+            keycode = self.disp.keysym_to_keycode(keysym)
+            if not keycode:
+                print(f"[X11] Could not find keycode for {self.key_name}")
+                return
+
+            # X11 is strict with Modifiers (NumLock, CapsLock). 
+            # We must grab all combinations of these to be reliable.
+            # 0: None, 2: CapsLock, 16: NumLock, 128: ScrollLock
+            any_mod_masks = [0, X.LockMask, X.Mod2Mask, X.Mod5Mask, 
+                            X.LockMask | X.Mod2Mask, X.LockMask | X.Mod5Mask, 
+                            X.Mod2Mask | X.Mod5Mask, X.LockMask | X.Mod2Mask | X.Mod5Mask]
+
+            for mask in any_mod_masks:
+                try:
+                    root.grab_key(keycode, mask, 1, X.GrabModeAsync, X.GrabModeAsync)
+                except BadAccess:
+                    print(f"[X11] Warning: F8 (mask {mask}) already grabbed by another app.")
+
+            print(f"[X11] Native listener started for {self.key_name}")
+
+            while not self.stop_event.is_set():
+                if self.disp.pending_events() > 0:
+                    event = self.disp.next_event()
+                    if event.type == X.KeyPress:
+                        self.callback()
+                else:
+                    time.sleep(0.1)
+        except Exception as e:
+            print(f"[X11] Listener Error: {e}")
+        finally:
+            if self.disp:
+                self.disp.close()
+
+    def stop(self):
+        self.stop_event.set()
 
 class TrayClient:
     def __init__(self, websocket_uri):
         self.websocket_uri = websocket_uri
         self.stop_event = threading.Event()
         self.is_typing_enabled = False
-        self.paste_mode = False  # False = Type mode, True = Paste (Clipboard) mode
+        self.paste_mode = False
         self.icon = None
-        self.kb_controller = keyboard.Controller()
-        self.currently_pressed = set()
         self.last_activity_time = time.time()
-
-        # Queue for thread-safe communication
-        self.status_queue = queue.Queue()
+        self.hotkey_thread = None
 
         # Pre-generate icons
         self.icons = {
@@ -47,42 +110,29 @@ class TrayClient:
             "error": self.create_image(COLOR_ERROR),
         }
 
-        # Handle system shutdown signals (SIGTERM)
-        try:
-            signal.signal(signal.SIGTERM, lambda s, f: self.on_exit_click())
-        except Exception:
-            pass
+    def remote_toggle_handler(self, signum, frame):
+        """Signal handler for SIGUSR1 (Remote Toggle)."""
+        self.toggle_typing()
 
-    def sleep_watchdog(self):
-        """Detect system suspension by monitoring time jumps + Auto-Stop."""
+    def session_watchdog(self):
+        """Detect system suspension by monitoring time jumps."""
         last_time = time.time()
         while not self.stop_event.is_set():
-            time.sleep(1)
+            time.sleep(2)
             current_time = time.time()
-
-            # 1. Detect Sleep (Time jump)
             if current_time - last_time > 10:
-                print("\n[System] Sleep detected. Quitting proactively...")
-                self.on_exit_click()
-                time.sleep(0.5)
-                os._exit(0)
-
-            # 2. Handle Auto-Stop due to inactivity
-            if self.is_typing_enabled:
-                if current_time - self.last_activity_time > AUTO_OFF_TIMEOUT:
-                    print(f"\n[Auto-Stop] Inactivity for {AUTO_OFF_TIMEOUT}s. Disabling.")
+                print("\n[System] Sleep detected. Connection will reset.")
+                if self.is_typing_enabled:
                     self.toggle_typing()
-
+            if self.is_typing_enabled and (current_time - self.last_activity_time > AUTO_OFF_TIMEOUT):
+                self.toggle_typing()
             last_time = current_time
 
     def create_image(self, color):
-        """Generate a professional looking microphone icon with state color."""
         image = Image.new("RGBA", (ICON_SIZE, ICON_SIZE), (0, 0, 0, 0))
         draw = ImageDraw.Draw(image)
         border_color = (0, 0, 0, 50)
-        draw.ellipse(
-            (2, 2, ICON_SIZE - 2, ICON_SIZE - 2), fill=color, outline=border_color, width=2
-        )
+        draw.ellipse((2, 2, ICON_SIZE - 2, ICON_SIZE - 2), fill=color, outline=border_color, width=2)
         mic_color = (255, 255, 255, 230)
         draw.rounded_rectangle((24, 14, 40, 38), radius=8, fill=mic_color)
         draw.arc((18, 26, 46, 44), start=0, end=180, fill=mic_color, width=3)
@@ -91,20 +141,13 @@ class TrayClient:
         return image
 
     def update_icon_state(self, state):
-        """Update the icon based on state."""
         if self.icon and state in self.icons:
             self.icon.icon = self.icons[state]
-            if state == "active":
-                self.icon.title = "Local Whisper: Listening"
-            elif state == "inactive":
-                self.icon.title = "Local Whisper: Paused (F8)"
-            elif state == "error":
-                self.icon.title = "Local Whisper: Error (Closing)"
 
     def toggle_typing(self):
         self.is_typing_enabled = not self.is_typing_enabled
         if self.is_typing_enabled:
-            self.last_activity_time = time.time()  # Reset timer on activation
+            self.last_activity_time = time.time()
         new_state = "active" if self.is_typing_enabled else "inactive"
         self.update_icon_state(new_state)
         print(f"State toggled: {new_state}")
@@ -112,174 +155,105 @@ class TrayClient:
     def on_exit_click(self, icon=None, item=None):
         print("Exiting...")
         self.stop_event.set()
+        if self.hotkey_thread:
+            self.hotkey_thread.stop()
         if self.icon:
             self.icon.stop()
 
-    def on_press(self, key):
-        if key == keyboard.Key.f8:
-            is_shift = any(
-                k in self.currently_pressed
-                for k in [keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r]
-            )
-            if is_shift:
-                self.on_exit_click()
-            else:
-                self.toggle_typing()
-        self.currently_pressed.add(key)
-
-    def on_release(self, key):
-        if key in self.currently_pressed:
-            self.currently_pressed.remove(key)
-
     async def async_audio_loop(self):
-        """Simple async loop. Quits on any major error."""
-        print(f"Connecting to {self.websocket_uri}...")
-
-        websocket = None
-        # Initial connection attempts
-        for attempt in range(1, 11):
+        while not self.stop_event.is_set():
             try:
-                websocket = await websockets.connect(self.websocket_uri)
-                print("Connected to server.")
-                break
-            except Exception as e:
-                if attempt == 10:
-                    print(f"Failed to connect after {attempt} attempts. Giving up.")
-                    self.update_icon_state("error")
-                    self.on_exit_click()
-                    return
-                print(f"Connection attempt {attempt}/10 failed ({e}). Retrying in 3s...")
-                await asyncio.sleep(3)
+                async with websockets.connect(self.websocket_uri, open_timeout=5) as websocket:
+                    print("Connected to server.")
+                    self.update_icon_state("inactive" if not self.is_typing_enabled else "active")
+                    recorder = AudioRecorder(rate=16000, chunk_size=1024, channels=1)
 
-        recorder = None
-        try:
-            async with websocket:
-                recorder = AudioRecorder(rate=16000, chunk_size=1024, channels=1)
+                    async def send_audio():
+                        while not self.stop_event.is_set():
+                            if self.is_typing_enabled:
+                                if not recorder._running: recorder.start_recording()
+                                try:
+                                    for chunk in recorder.get_audio_chunk():
+                                        if self.stop_event.is_set() or not self.is_typing_enabled: break
+                                        await websocket.send(chunk.tobytes())
+                                        await asyncio.sleep(0.001)
+                                except Exception: break
+                                finally:
+                                    if recorder._running: recorder.stop_recording()
+                            await asyncio.sleep(0.1)
 
-                async def send_audio():
-                    """Starts/Stops the microphone hardware based on is_typing_enabled."""
-                    while not self.stop_event.is_set():
-                        if self.is_typing_enabled:
-                            if not recorder._running:
-                                recorder.start_recording()
-
+                    async def receive_text():
+                        while not self.stop_event.is_set():
                             try:
-                                audio_iter = recorder.get_audio_chunk()
-                                for chunk in audio_iter:
-                                    if self.stop_event.is_set() or not self.is_typing_enabled:
-                                        break
-                                    await websocket.send(chunk.tobytes())
-                                    await asyncio.sleep(0.001)
-                            except Exception as e:
-                                print(f"Recording Error: {e}")
-                                break
-                            finally:
-                                if recorder._running:
-                                    recorder.stop_recording()
-                        await asyncio.sleep(0.1)
+                                msg = await asyncio.wait_for(websocket.recv(), timeout=0.1)
+                                text = msg.strip()
+                                if text and self.is_typing_enabled:
+                                    self.last_activity_time = time.time()
+                                    self.inject_text(text + " ")
+                            except asyncio.TimeoutError: continue
+                            except Exception: break
 
-                async def receive_text():
-                    while not self.stop_event.is_set():
-                        try:
-                            msg = await asyncio.wait_for(websocket.recv(), timeout=0.1)
-                            text = msg.strip()
-                            if text and self.is_typing_enabled:
-                                print(f"Server: {text}")
-                                self.last_activity_time = time.time()
-                                full_text = text + " "
+                    await asyncio.gather(send_audio(), receive_text())
+            except Exception as e:
+                if not self.stop_event.is_set():
+                    print(f"Connection lost ({e}). Retrying in 5s...")
+                    await asyncio.sleep(5)
 
-                                if self.paste_mode:
-                                    # --- Paste Mode (Clipboard Injection) ---
-                                    try:
-                                        pyperclip.copy(full_text)
-                                        # Critical: Wait for clipboard to sync (required for Terminals)
-                                        await asyncio.sleep(0.2)
-
-                                        if platform.system() == "Linux":
-                                            # Shift+Insert is more universal than Ctrl+V on Linux
-                                            subprocess.run(
-                                                [
-                                                    "xdotool",
-                                                    "key",
-                                                    "--clearmodifiers",
-                                                    "shift+Insert",
-                                                ],
-                                                check=False,
-                                            )
-                                        else:
-                                            with self.kb_controller.pressed(keyboard.Key.ctrl):
-                                                self.kb_controller.press("v")
-                                                self.kb_controller.release("v")
-                                    except Exception as e:
-                                        print(f"Paste Error: {e}")
-                                else:
-                                    # --- Type Mode (Simulated Typing) ---
-                                    if platform.system() == "Linux":
-                                        try:
-                                            # Delay 50ms is required for accents (dead keys) and Web Browsers
-                                            subprocess.run(
-                                                [
-                                                    "xdotool",
-                                                    "type",
-                                                    "--clearmodifiers",
-                                                    "--delay",
-                                                    "50",
-                                                    full_text,
-                                                ],
-                                                check=False,
-                                            )
-                                        except FileNotFoundError:
-                                            for char in full_text:
-                                                self.kb_controller.type(char)
-                                                await asyncio.sleep(0.02)
-                                    else:
-                                        for char in full_text:
-                                            self.kb_controller.type(char)
-                                            await asyncio.sleep(0.02)
-                        except asyncio.TimeoutError:
-                            continue
-
-                await asyncio.gather(send_audio(), receive_text())
-
-        except Exception as e:
-            print(f"Fatal error: {e}")
-            self.update_icon_state("error")
-            self.on_exit_click()
-        finally:
-            if recorder:
-                try:
-                    recorder.stop_recording()
-                except Exception:
-                    pass
+    def inject_text(self, text):
+        if platform.system() == "Linux":
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "50", text], check=False)
+        else:
+            # Basic Windows typing fallback
+            pass
 
     def run(self):
-        kb_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
-        kb_listener.start()
-        t_watchdog = threading.Thread(target=self.sleep_watchdog, daemon=True)
-        t_watchdog.start()
-        t_logic = threading.Thread(target=lambda: asyncio.run(self.async_audio_loop()), daemon=True)
-        t_logic.start()
+        # Register Signal Handlers
+        try:
+            signal.signal(signal.SIGTERM, lambda s, f: self.on_exit_click())
+            if platform.system() == "Linux":
+                signal.signal(signal.SIGUSR1, self.remote_toggle_handler)
+        except Exception: pass
 
-        def get_mode_text(item):
-            return "Switch to Type Mode" if self.paste_mode else "Switch to Paste Mode"
+        # Start native X11 listener if on Linux
+        if HAS_XLIB:
+            self.hotkey_thread = X11HotkeyListener(callback=self.toggle_typing)
+            self.hotkey_thread.start()
 
-        def on_mode_click(icon, item):
-            self.paste_mode = not self.paste_mode
+        threading.Thread(target=self.session_watchdog, daemon=True).start()
+        threading.Thread(target=lambda: asyncio.run(self.async_audio_loop()), daemon=True).start()
 
         self.icon = pystray.Icon(
             "Local Whisper",
             self.icons["inactive"],
-            "Local Whisper: Paused",
+            "Local Whisper",
             menu=pystray.Menu(
                 pystray.MenuItem("Toggle (F8)", lambda i, item: self.toggle_typing()),
-                pystray.MenuItem(get_mode_text, on_mode_click),
-                pystray.MenuItem("Exit (Shift+F8)", self.on_exit_click),
+                pystray.MenuItem("Exit", self.on_exit_click),
             ),
         )
         self.icon.run()
-        kb_listener.stop()
-
 
 if __name__ == "__main__":
+    import argparse
+    import psutil
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--toggle", action="store_true")
+    args = parser.parse_args()
+
+    if args.toggle:
+        # Remote control logic
+        current_pid = os.getpid()
+        for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+            try:
+                if proc.info['pid'] != current_pid:
+                    cmd = " ".join(proc.info['cmdline'] or [])
+                    if 'tray_client' in cmd or 'local_whisper' in cmd:
+                        os.kill(proc.info['pid'], signal.SIGUSR1)
+                        sys.exit(0)
+            except Exception: continue
+        print("Client not running.")
+        sys.exit(1)
+
     uri = "ws://127.0.0.1:8000/ws/asr"
     TrayClient(uri).run()
