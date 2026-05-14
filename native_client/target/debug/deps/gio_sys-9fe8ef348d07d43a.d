@@ -1,8 +1,0 @@
-/home/mathieu/dev/projects/tts_local/native_client/target/debug/deps/gio_sys-9fe8ef348d07d43a.d: /home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/lib.rs /home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/manual.rs
-
-/home/mathieu/dev/projects/tts_local/native_client/target/debug/deps/libgio_sys-9fe8ef348d07d43a.rlib: /home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/lib.rs /home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/manual.rs
-
-/home/mathieu/dev/projects/tts_local/native_client/target/debug/deps/libgio_sys-9fe8ef348d07d43a.rmeta: /home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/lib.rs /home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/manual.rs
-
-/home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/lib.rs:
-/home/mathieu/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gio-sys-0.18.1/src/manual.rs:
