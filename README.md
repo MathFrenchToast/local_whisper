@@ -13,28 +13,30 @@ This runs the heavy ASR engine in a container (CPU mode by default).
 # Build the image
 docker build -t local-whisper-server .
 
-# Run container in background (Change 'cpu' to 'cuda' and add '--gpus all' for NVIDIA GPU)
-docker run -d -p 8000:8000 --env DEVICE=cpu local-whisper-server
+# Run container in background (Change to 'DEVICE=cpu' to 'cuda' and remove  '--gpus all' for CPU run)
+docker run -d -p 8000:8000 --env DEVICE=cuda --gpus all local-whisper-server
 ```
 
 ### 2. Start the Client
 Choose the method that fits your needs:
 
-#### A. Download Pre-built Binary (Recommended for Users)
-Go to the **[GitHub Releases](https://github.com/MathFrenchToast/local_whisper/releases)** page and download the executable for your OS:
-- **Windows**: `local_whisper.exe` (Standalone, no installation needed)
-- **Linux**: `local_whisper-linux` (Standalone binary)
+#### A. Native Client (Recommended for Stability & Performance)
+The native Rust client provides the best experience, especially on Linux, by avoiding system freezes and offering low-latency audio.
+```bash
+cd native_client
+# Run directly (requires Rust installed)
+cargo run --release
+```
+*Standalone binaries for Windows and Linux are available in the [Releases](https://github.com/MathFrenchToast/local_whisper/releases) page.*
 
-#### B. Run from Source (For Developers)
+#### B. Python Tray Client (Legacy)
 ```bash
 # Setup python environment
 python3 -m venv venv
 source venv/bin/activate
-
-# Install client dependencies
 pip install -r requirements-client.txt
 
-# Launch the Tray App
+# Launch the App
 python -m src.tray_client
 ```
 
@@ -227,31 +229,29 @@ python -m src.keyboard_client
 *   **F8**: Toggle typing ON/OFF. The client starts in **DISABLED** mode by default to prevent accidental typing. Press F8 once you have focused the desired text field.
 *   **Ctrl+C**: Stop the client (in the terminal).
 
-### 4. Running the System Tray Client (Cross-Platform)
+### 4. Running the Native System Tray Client (Recommended)
 
-This is the most advanced client, designed to look and feel like a native application on Windows, macOS, and Linux. It minimizes to the system tray (notification area).
+This is the high-performance client, designed to look and feel like a native application on Windows and Linux.
 
 **Features:**
-*   **System Tray Icon:** Shows status via color (🔴 Paused, 🟢 Active, 🟡 Error).
-*   **Background Operation:** Runs silently in the background.
+*   **Native Stability:** Built in Rust, it solves the "Black Screen" and UI freeze issues on Linux by using native system APIs instead of Python keyboard grabs.
+*   **System Tray Icon:** Shows status via color (🔴 Paused, 🟢 Active).
+*   **Low Latency:** Direct hardware audio access via PipeWire/ALSA (Linux) or WASAPI (Windows).
 *   **Global Hotkey:** Press **F8** anywhere to toggle transcription.
-*   **Two Insertion Modes:** (Toggle via right-click menu)
-    *   **Type Mode (Default):** Simulates keyboard typing. Best for Terminals and general use.
-    *   **Paste Mode:** Uses the clipboard to inject text instantly. Useful for specific GUI apps where typing is slow or blocked.
-*   **Menu:** Right-click the icon to Exit, or change the insertion mode.
-*   **Emergency Exit:** Press **Shift + F8** to quit the application instantly.
+*   **Auto-Reconnect:** Automatically recovers if the server is restarted or the computer wakes from sleep.
 
-**To start the tray client:**
+**To build and start:**
 ```bash
-# Make sure you are in the virtual environment
-source venv/bin/activate
-# Run the tray client
-python -m src.tray_client
+cd native_client
+cargo build --release
+./target/release/native_client
 ```
 
-*Note for Linux Users (Gnome/Wayland):* 
-- If you don't see the icon, ensure you have the "AppIndicator and KStatusNotifierItem Support" extension installed.
-- For keyboard emulation to work in native Wayland applications (like GNOME Text Editor), ensure you have installed `xclip` and `xdotool` (`sudo apt install xclip xdotool`). The client uses a clipboard-injection technique to bypass Wayland security restrictions.
+*Note for Linux Users:* Ensure you have the required system libraries installed:
+```bash
+sudo apt install libasound2-dev libdbus-1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
+```
+
 
 ### 5. Browser Extensions (Firefox & Chrome)
 

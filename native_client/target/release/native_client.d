@@ -1,0 +1,1 @@
+/home/mathieu/dev/projects/tts_local/native_client/target/release/native_client: /home/mathieu/dev/projects/tts_local/native_client/src/audio.rs /home/mathieu/dev/projects/tts_local/native_client/src/main.rs /home/mathieu/dev/projects/tts_local/native_client/src/tray.rs /home/mathieu/dev/projects/tts_local/native_client/src/websocket.rs
