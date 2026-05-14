@@ -34,6 +34,7 @@ class TrayClient:
         self.paste_mode = False  # False = Type mode, True = Paste (Clipboard) mode
         self.icon = None
         self.kb_controller = keyboard.Controller()
+        self.kb_listener = None
         self.currently_pressed = set()
         self.last_activity_time = time.time()
 
@@ -53,21 +54,66 @@ class TrayClient:
         except Exception:
             pass
 
-    def sleep_watchdog(self):
-        """Detect system suspension by monitoring time jumps + Auto-Stop."""
+    def start_kb_listener(self):
+        """Starts the keyboard listener for the F8 hotkey."""
+        if self.kb_listener:
+            self.kb_listener.stop()
+        self.kb_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+        self.kb_listener.start()
+
+    def session_watchdog(self):
+        """Detect system suspension and lock/unlock events."""
         last_time = time.time()
+        is_locked = False
         while not self.stop_event.is_set():
-            time.sleep(1)
+            time.sleep(2)
             current_time = time.time()
 
             # 1. Detect Sleep (Time jump)
             if current_time - last_time > 10:
-                print("\n[System] Sleep detected. Quitting proactively...")
-                self.on_exit_click()
-                time.sleep(0.5)
-                os._exit(0)
+                print("\n[System] Sleep detected. Connection will reset automatically.")
+                # We don't exit anymore, just let the async loop handle reconnection
+                if self.is_typing_enabled:
+                    self.toggle_typing()
 
-            # 2. Handle Auto-Stop due to inactivity
+            # 2. Detect Lock/Unlock (Linux/GNOME specific)
+            if platform.system() == "Linux":
+                try:
+                    # Query GNOME ScreenSaver status
+                    res = subprocess.run(
+                        [
+                            "gdbus",
+                            "call",
+                            "--session",
+                            "--dest",
+                            "org.gnome.ScreenSaver",
+                            "--object-path",
+                            "/org/gnome/ScreenSaver",
+                            "--method",
+                            "org.gnome.ScreenSaver.GetActive",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=1,
+                        check=False,
+                    )
+                    currently_locked = "true" in res.stdout.lower()
+
+                    if currently_locked and not is_locked:
+                        print("[System] Session Locked. Disabling listener to prevent X11 conflicts.")
+                        is_locked = True
+                        if self.is_typing_enabled:
+                            self.toggle_typing()
+                        if self.kb_listener:
+                            self.kb_listener.stop()
+                    elif not currently_locked and is_locked:
+                        print("[System] Session Unlocked. Re-enabling listener.")
+                        is_locked = False
+                        self.start_kb_listener()
+                except Exception:
+                    pass
+
+            # 3. Handle Auto-Stop due to inactivity
             if self.is_typing_enabled:
                 if current_time - self.last_activity_time > AUTO_OFF_TIMEOUT:
                     print(f"\n[Auto-Stop] Inactivity for {AUTO_OFF_TIMEOUT}s. Disabling.")
@@ -132,130 +178,116 @@ class TrayClient:
             self.currently_pressed.remove(key)
 
     async def async_audio_loop(self):
-        """Simple async loop. Quits on any major error."""
-        print(f"Connecting to {self.websocket_uri}...")
-
-        websocket = None
-        # Initial connection attempts
-        for attempt in range(1, 11):
+        """Persistent loop that handles connection and reconnection."""
+        while not self.stop_event.is_set():
+            print(f"Connecting to {self.websocket_uri}...")
+            websocket = None
             try:
-                websocket = await websockets.connect(self.websocket_uri)
+                # Initial connection attempt
+                websocket = await websockets.connect(self.websocket_uri, open_timeout=5)
                 print("Connected to server.")
-                break
+                self.update_icon_state("inactive" if not self.is_typing_enabled else "active")
             except Exception as e:
-                if attempt == 10:
-                    print(f"Failed to connect after {attempt} attempts. Giving up.")
-                    self.update_icon_state("error")
-                    self.on_exit_click()
-                    return
-                print(f"Connection attempt {attempt}/10 failed ({e}). Retrying in 3s...")
-                await asyncio.sleep(3)
+                print(f"Connection failed: {e}. Retrying in 5s...")
+                await asyncio.sleep(5)
+                continue
 
-        recorder = None
-        try:
-            async with websocket:
-                recorder = AudioRecorder(rate=16000, chunk_size=1024, channels=1)
+            recorder = None
+            try:
+                async with websocket:
+                    recorder = AudioRecorder(rate=16000, chunk_size=1024, channels=1)
 
-                async def send_audio():
-                    """Starts/Stops the microphone hardware based on is_typing_enabled."""
-                    while not self.stop_event.is_set():
-                        if self.is_typing_enabled:
-                            if not recorder._running:
-                                recorder.start_recording()
+                    async def send_audio():
+                        """Starts/Stops the microphone hardware based on is_typing_enabled."""
+                        while not self.stop_event.is_set():
+                            if self.is_typing_enabled:
+                                if not recorder._running:
+                                    recorder.start_recording()
 
+                                try:
+                                    audio_iter = recorder.get_audio_chunk()
+                                    for chunk in audio_iter:
+                                        if self.stop_event.is_set() or not self.is_typing_enabled:
+                                            break
+                                        await websocket.send(chunk.tobytes())
+                                        await asyncio.sleep(0.001)
+                                except Exception as e:
+                                    print(f"Recording Error: {e}")
+                                    break
+                                finally:
+                                    if recorder._running:
+                                        recorder.stop_recording()
+                            await asyncio.sleep(0.1)
+
+                    async def receive_text():
+                        while not self.stop_event.is_set():
                             try:
-                                audio_iter = recorder.get_audio_chunk()
-                                for chunk in audio_iter:
-                                    if self.stop_event.is_set() or not self.is_typing_enabled:
-                                        break
-                                    await websocket.send(chunk.tobytes())
-                                    await asyncio.sleep(0.001)
-                            except Exception as e:
-                                print(f"Recording Error: {e}")
-                                break
-                            finally:
-                                if recorder._running:
-                                    recorder.stop_recording()
-                        await asyncio.sleep(0.1)
+                                msg = await asyncio.wait_for(websocket.recv(), timeout=0.1)
+                                text = msg.strip()
+                                if text and self.is_typing_enabled:
+                                    print(f"Server: {text}")
+                                    self.last_activity_time = time.time()
+                                    full_text = text + " "
 
-                async def receive_text():
-                    while not self.stop_event.is_set():
-                        try:
-                            msg = await asyncio.wait_for(websocket.recv(), timeout=0.1)
-                            text = msg.strip()
-                            if text and self.is_typing_enabled:
-                                print(f"Server: {text}")
-                                self.last_activity_time = time.time()
-                                full_text = text + " "
-
-                                if self.paste_mode:
-                                    # --- Paste Mode (Clipboard Injection) ---
-                                    try:
-                                        pyperclip.copy(full_text)
-                                        # Critical: Wait for clipboard to sync (required for Terminals)
-                                        await asyncio.sleep(0.2)
-
-                                        if platform.system() == "Linux":
-                                            # Shift+Insert is more universal than Ctrl+V on Linux
-                                            subprocess.run(
-                                                [
-                                                    "xdotool",
-                                                    "key",
-                                                    "--clearmodifiers",
-                                                    "shift+Insert",
-                                                ],
-                                                check=False,
-                                            )
-                                        else:
-                                            with self.kb_controller.pressed(keyboard.Key.ctrl):
-                                                self.kb_controller.press("v")
-                                                self.kb_controller.release("v")
-                                    except Exception as e:
-                                        print(f"Paste Error: {e}")
-                                else:
-                                    # --- Type Mode (Simulated Typing) ---
-                                    if platform.system() == "Linux":
+                                    if self.paste_mode:
+                                        # --- Paste Mode (Clipboard Injection) ---
                                         try:
-                                            # Delay 50ms is required for accents (dead keys) and Web Browsers
-                                            subprocess.run(
-                                                [
-                                                    "xdotool",
-                                                    "type",
-                                                    "--clearmodifiers",
-                                                    "--delay",
-                                                    "50",
-                                                    full_text,
-                                                ],
-                                                check=False,
-                                            )
-                                        except FileNotFoundError:
+                                            pyperclip.copy(full_text)
+                                            # Critical: Wait for clipboard to sync
+                                            await asyncio.sleep(0.2)
+
+                                            if platform.system() == "Linux":
+                                                subprocess.run(
+                                                    ["xdotool", "key", "--clearmodifiers", "shift+Insert"],
+                                                    check=False,
+                                                )
+                                            else:
+                                                with self.kb_controller.pressed(keyboard.Key.ctrl):
+                                                    self.kb_controller.press("v")
+                                                    self.kb_controller.release("v")
+                                        except Exception as e:
+                                            print(f"Paste Error: {e}")
+                                    else:
+                                        # --- Type Mode (Simulated Typing) ---
+                                        if platform.system() == "Linux":
+                                            try:
+                                                subprocess.run(
+                                                    ["xdotool", "type", "--clearmodifiers", "--delay", "50", full_text],
+                                                    check=False,
+                                                )
+                                            except FileNotFoundError:
+                                                for char in full_text:
+                                                    self.kb_controller.type(char)
+                                                    await asyncio.sleep(0.02)
+                                        else:
                                             for char in full_text:
                                                 self.kb_controller.type(char)
                                                 await asyncio.sleep(0.02)
-                                    else:
-                                        for char in full_text:
-                                            self.kb_controller.type(char)
-                                            await asyncio.sleep(0.02)
-                        except asyncio.TimeoutError:
-                            continue
+                            except asyncio.TimeoutError:
+                                continue
+                            except Exception as e:
+                                print(f"Receive Error: {e}")
+                                break
 
-                await asyncio.gather(send_audio(), receive_text())
+                    await asyncio.gather(send_audio(), receive_text())
 
-        except Exception as e:
-            print(f"Fatal error: {e}")
-            self.update_icon_state("error")
-            self.on_exit_click()
-        finally:
-            if recorder:
-                try:
-                    recorder.stop_recording()
-                except Exception:
-                    pass
+            except (websockets.exceptions.ConnectionClosed, OSError) as e:
+                print(f"Connection lost: {e}. Reconnecting...")
+            except Exception as e:
+                print(f"Logic error: {e}")
+            finally:
+                if recorder:
+                    try:
+                        recorder.stop_recording()
+                    except Exception:
+                        pass
+                if not self.stop_event.is_set():
+                    await asyncio.sleep(3)  # Wait before reconnecting
+
 
     def run(self):
-        kb_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
-        kb_listener.start()
-        t_watchdog = threading.Thread(target=self.sleep_watchdog, daemon=True)
+        self.start_kb_listener()
+        t_watchdog = threading.Thread(target=self.session_watchdog, daemon=True)
         t_watchdog.start()
         t_logic = threading.Thread(target=lambda: asyncio.run(self.async_audio_loop()), daemon=True)
         t_logic.start()
@@ -277,7 +309,9 @@ class TrayClient:
             ),
         )
         self.icon.run()
-        kb_listener.stop()
+        if self.kb_listener:
+            self.kb_listener.stop()
+
 
 
 if __name__ == "__main__":
